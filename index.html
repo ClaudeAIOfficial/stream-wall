@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stream wall</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1114;--bar:#171d21;--ink:#f1f4f2;--dim:#9aa7a8;--line:#2b3439;--hot:#ff5a36}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;padding:10px 14px;background:var(--bar);position:sticky;top:0;z-index:2}
+h1{font-size:18px;margin:0}
+form{display:flex;flex:1 1 280px;max-width:520px;gap:8px}
+input[type=text]{flex:1;height:44px;padding:0 12px;font-size:16px;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:6px}
+button{min-height:44px;padding:0 13px;font:inherit;font-size:14px;color:var(--ink);background:#232c31;border:0;border-radius:6px;cursor:pointer}
+button:hover{background:#303b41}
+button.main,button[aria-pressed=true]{background:var(--hot);color:#160501;font-weight:600}
+:focus-visible{outline:2px solid #fff;outline-offset:2px}
+label{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--dim)}
+input[type=range]{accent-color:var(--hot);height:44px}
+#msg{padding:0 14px;color:#ffc2b3;font-size:14px}
+#msg:not(:empty){padding-block:10px}
+#wall{display:grid;gap:10px;padding:10px;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--size,420px)),1fr));align-items:start}
+.tile{background:var(--bar);border-radius:6px;overflow:hidden}
+.tile.big{grid-column:1/-1}
+.video{width:100%;aspect-ratio:16/9;min-height:300px;max-height:80vh;background:#000}
+.video iframe,.chat iframe{display:block;width:100%;height:100%;border:0}
+.chat{height:420px}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:6px}
+.name{flex:1 1 100%;padding-left:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink);font-weight:600;text-decoration:none}
+.state{font-size:13px;color:var(--dim);font-weight:400;margin-left:6px}
+.live .state{color:var(--hot)}
+#empty{padding:12vh 20px;text-align:center;color:var(--dim)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>Stream wall</h1>
+  <form id="form">
+    <input type="text" id="names" aria-label="Streamer names or Twitch links" placeholder="Streamer names or Twitch links" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <button class="main">Add</button>
+  </form>
+  <label>Size <input type="range" id="size" min="400" max="1000" step="20"></label>
+  <button id="mute">Mute all</button>
+  <button id="share">Copy wall link</button>
+</header>
+<div id="msg" role="status"></div>
+<div id="empty">Your wall is empty. Add several streamers at once, separated by spaces or commas.</div>
+<main id="wall"></main>
+
+<script src="https://embed.twitch.tv/embed/v1.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const KEY = 'stream-wall';
+const tiles = new Map(); // channel -> {el, player, refresh}
+let state = { channels: [], size: 420, sound: null, big: null };
+try { state = { ...state, ...JSON.parse(localStorage.getItem(KEY)) }; } catch {}
+
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {} };
+const say = text => { $('msg').textContent = text; };
+
+// Accepts "name", "@name" and "twitch.tv/name" links, several at once.
+function parse(text) {
+  const good = [], bad = [];
+  for (const part of text.split(/[\s,;]+/).filter(Boolean)) {
+    const name = part.replace(/^(https?:\/\/)?((www|m)\.)?twitch\.tv\//i, '').replace(/^@/, '').split(/[/?#]/)[0].toLowerCase();
+    (/^[a-z0-9_]{2,25}$/.test(name) ? good : bad).push(name || part);
+  }
+  return { good, bad };
+}
+
+function button(text, label, onclick) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = text; b.ariaLabel = label; b.title = label; b.onclick = onclick;
+  return b;
+}
+
+function makeTile(ch) {
+  const el = document.createElement('section');
+  el.className = 'tile';
+  const video = document.createElement('div');
+  video.className = 'video'; video.id = 'player-' + ch;
+  const row = document.createElement('div');
+  row.className = 'row';
+  const name = document.createElement('a');
+  name.className = 'name'; name.href = 'https://www.twitch.tv/' + ch; name.target = '_blank'; name.rel = 'noopener';
+  name.textContent = ch;
+  const status = document.createElement('span');
+  status.className = 'state';
+  name.append(status);
+
+  const sound = button('Sound', 'Hear only ' + ch, () => { state.sound = state.sound === ch ? null : ch; update(); });
+  const big = button('Big', 'Enlarge ' + ch, () => { state.big = state.big === ch ? null : ch; update(); });
+  const chat = button('Chat', 'Show chat for ' + ch, () => {
+    const open = el.querySelector('.chat');
+    if (open) open.remove();
+    else {
+      const box = document.createElement('div'), f = document.createElement('iframe');
+      box.className = 'chat'; f.title = ch + ' chat';
+      f.src = `https://www.twitch.tv/embed/${ch}/chat?darkpopout&parent=${location.hostname}`;
+      box.append(f); el.append(box);
+    }
+    chat.ariaPressed = String(!open);
+  });
+  chat.ariaPressed = 'false';
+  row.append(name, sound, big, chat,
+    button('←', 'Move ' + ch + ' earlier', () => move(ch, -1)),
+    button('→', 'Move ' + ch + ' later', () => move(ch, 1)),
+    button('✕', 'Remove ' + ch, () => remove(ch)));
+  el.append(video, row);
+  $('wall').append(el);
+
+  const tile = { el, player: null, refresh() {
+    sound.ariaPressed = String(state.sound === ch);
+    big.ariaPressed = String(state.big === ch);
+    el.classList.toggle('big', state.big === ch);
+    // CSS order, not DOM moves: moving an iframe would restart the stream.
+    el.style.order = state.big === ch ? -1 : state.channels.indexOf(ch);
+    try { tile.player?.setMuted(state.sound !== ch); } catch {}
+  } };
+  if (window.Twitch?.Player && location.hostname) {
+    const P = Twitch.Player;
+    tile.player = new P(video.id, { channel: ch, width: '100%', height: '100%', parent: [location.hostname], muted: true, autoplay: true });
+    const mark = live => { status.textContent = live ? 'Live' : 'Offline'; el.classList.toggle('live', live); };
+    tile.player.addEventListener(P.ONLINE, () => mark(true));
+    tile.player.addEventListener(P.OFFLINE, () => mark(false));
+    tile.player.addEventListener(P.READY, () => tile.refresh());
+  }
+  tiles.set(ch, tile);
+}
+
+function update() {
+  for (const ch of state.channels) if (!tiles.has(ch)) makeTile(ch);
+  for (const t of tiles.values()) t.refresh();
+  $('empty').hidden = state.channels.length > 0;
+  $('wall').style.setProperty('--size', state.size + 'px');
+  save();
+}
+
+function add(text) {
+  const { good, bad } = parse(text);
+  state.channels = [...new Set([...state.channels, ...good])];
+  say(bad.length ? 'Not a valid Twitch name: ' + bad.join(', ') : '');
+  update();
+}
+
+function move(ch, step) {
+  const a = state.channels, i = a.indexOf(ch), j = i + step;
+  if (j < 0 || j >= a.length) return;
+  [a[i], a[j]] = [a[j], a[i]];
+  update();
+}
+
+function remove(ch) {
+  state.channels = state.channels.filter(c => c !== ch);
+  if (state.sound === ch) state.sound = null;
+  if (state.big === ch) state.big = null;
+  tiles.get(ch).el.remove();
+  tiles.delete(ch);
+  update();
+}
+
+$('form').onsubmit = e => { e.preventDefault(); add($('names').value); $('names').value = ''; };
+$('size').value = state.size;
+$('size').oninput = e => { state.size = +e.target.value; update(); };
+$('mute').onclick = () => { state.sound = null; update(); };
+$('share').onclick = async () => {
+  const url = location.href.split('#')[0] + '#' + state.channels.join(',');
+  try { await navigator.clipboard.writeText(url); say('Link copied. It opens this same set of streamers.'); }
+  catch { say(url); }
+};
+
+// Browsers only allow sound after a click, so every visit starts muted.
+state.sound = null;
+const shared = decodeURIComponent(location.hash.slice(1));
+if (shared) history.replaceState(null, '', location.pathname + location.search);
+add(shared);
+if (!location.hostname) say('Twitch only plays on a web address, not from an opened file. Put this file on GitHub Pages or any web host.');
+else if (!window.Twitch?.Player) say('The Twitch player did not load. Turn off your ad blocker for this page and reload.');
+}
+</script>
+</body>
+</html>
